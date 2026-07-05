@@ -47,6 +47,11 @@
 - Fixed a bad `EventArg7` pointer assignment.
 - Replaced unsafe string copies with truncated safe copies.
 - Prevented chat trigger processing while MQ2Events is disabled.
+- Fed both incoming-chat and displayed-chat callbacks into the trigger matcher so OOC-style lines are seen reliably.
+- Added a short duplicate guard so the same chat line does not fire twice when both chat callbacks receive it.
+- Added case-tolerant matching for simple text triggers, so Tractor's `CC` OOC trigger also catches `cc` and mixed-case variants.
+- Queued all matching event commands instead of keeping only one pending command. This fixes setups like Tractor's camp-check INI where the same `CC` trigger exists for multiple zones and each command performs its own `${Zone.ID}` check.
+- Tightened duplicate protection so a case-insensitive trigger variant cannot queue the same named event twice from one chat line.
 
 ### Safety note
 

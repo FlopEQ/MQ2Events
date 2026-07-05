@@ -39,6 +39,11 @@
 //
 //
 
+#include <algorithm>
+#include <cctype>
+#include <map>
+#include <queue>
+
 #include <mq/Plugin.h>
 
 PreSetup("MQ2Events");
@@ -60,20 +65,37 @@ bool EventCommandReady = false;
 bool EventsActive = false;
 bool ShuttingDown = false;
 std::string EventCommandBuffer;
+std::queue<std::string> EventCommandQueue;
+std::string LastFedLine;
+uint64_t LastFedLineTime = 0;
+uint64_t NextFeedToken = 1;
+uint64_t CurrentFeedToken = 0;
 unsigned int eventID;
 
 struct EventTrigger
 {
 	std::string name;
 	std::string trigger;
+	bool generatedVariant = false;
+	uint64_t lastQueuedToken = 0;
 
-	EventTrigger(std::string&& name, std::string&& trigger)
+	EventTrigger(std::string&& name, std::string&& trigger, bool generatedVariant = false)
 		: name(std::move(name))
 		, trigger(std::move(trigger))
+		, generatedVariant(generatedVariant)
 	{
 	}
 };
 std::map<int, EventTrigger> s_eventTriggers;
+std::map<std::string, uint64_t> s_eventLastQueuedByName;
+
+static void ClearCommandQueue()
+{
+	std::queue<std::string> empty;
+	std::swap(EventCommandQueue, empty);
+	EventCommandReady = false;
+	EventCommandBuffer.clear();
+}
 
 static void EventsDebug(PlayerClient*, const char* Cmd)
 {
@@ -145,6 +167,7 @@ static void EventCommand(PlayerClient*, const char* szLine)
 	{
 		WriteChatColor("MQ2Events::Events disabled", USERCOLOR_TELL);
 		EventsActive = false;
+		ClearCommandQueue();
 		return;
 	}
 	else if (ci_equals(Arg1, "load"))
@@ -233,10 +256,16 @@ static void EventCommand(PlayerClient*, const char* szLine)
 	{
 		int count = 1;
 
+		WriteChatColorf("MQ2Events::INI: %s", USERCOLOR_TELL, INIFileName);
+		WriteChatColorf("MQ2Events::Global events are %s", USERCOLOR_TELL, EventsActive ? "ON" : "OFF");
 		for (const auto& [_, trigger] : s_eventTriggers)
 		{
-			WriteChatColorf("MQ2Events::Trigger %u--%s", USERCOLOR_TELL, count++, trigger.name.c_str());
+			if (trigger.generatedVariant)
+				continue;
+			WriteChatColorf("MQ2Events::Trigger %u--%s == %s", USERCOLOR_TELL, count++, trigger.name.c_str(), trigger.trigger.c_str());
 		}
+		if (count == 1)
+			WriteChatColor("MQ2Events::No active triggers are loaded.", USERCOLOR_TELL);
 	}
 	else
 	{
@@ -277,14 +306,35 @@ void CALLBACK MyEvent(unsigned int ID, void*, PBLECHVALUE pValues)
 		if (DEBUGGING)
 			WriteChatf("MQ2Events::MyEvent(): Found ID %u, setting event ready!", ID);
 
+		if (iter->second.lastQueuedToken == CurrentFeedToken)
+		{
+			if (DEBUGGING)
+				WriteChatf("MQ2Events::MyEvent(): Event [%s] already queued for this chat line.", iter->second.name.c_str());
+			return;
+		}
+		auto queuedByName = s_eventLastQueuedByName.find(iter->second.name);
+		if (queuedByName != s_eventLastQueuedByName.end() && queuedByName->second == CurrentFeedToken)
+		{
+			if (DEBUGGING)
+				WriteChatf("MQ2Events::MyEvent(): Event name [%s] already queued for this chat line.", iter->second.name.c_str());
+			return;
+		}
+
 		EventCommandBuffer = GetPrivateProfileString(iter->second.name, "command", "", INIFileName);
-		EventCommandReady = !EventCommandBuffer.empty();
+		if (!EventCommandBuffer.empty())
+		{
+			iter->second.lastQueuedToken = CurrentFeedToken;
+			s_eventLastQueuedByName[iter->second.name] = CurrentFeedToken;
+			EventCommandQueue.push(EventCommandBuffer);
+			EventCommandReady = true;
+		}
 	}
 }
 
 static void ClearTriggers()
 {
 	s_eventTriggers.clear();
+	s_eventLastQueuedByName.clear();
 
 	if (pEventsEvent)
 	{
@@ -297,19 +347,57 @@ static void DeleteTrigger(std::string_view name)
 	if (!pEventsEvent)
 		return;
 
-	for (auto iter = s_eventTriggers.begin(); iter != s_eventTriggers.end(); ++iter)
+	for (auto iter = s_eventTriggers.begin(); iter != s_eventTriggers.end();)
 	{
 		if (ci_equals(iter->second.name, name))
 		{
 			pEventsEvent->RemoveEvent(iter->first);
-
-			s_eventTriggers.erase(iter);
-			return;
+			iter = s_eventTriggers.erase(iter);
+		}
+		else
+		{
+			++iter;
 		}
 	}
 }
 
-static void AddTrigger(std::string&& name, std::string&& trigger)
+static std::string LowerCopy(std::string_view text)
+{
+	std::string result{ text };
+	std::transform(result.begin(), result.end(), result.begin(),
+		[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+	return result;
+}
+
+static std::string EventLineKey(const char* line)
+{
+	char key[MAX_STRING] = { 0 };
+	strncpy_s(key, line ? line : "", _TRUNCATE);
+	StripTextLinks(key);
+
+	std::string result;
+	result.reserve(strlen(key));
+	for (const char* c = key; *c; ++c)
+	{
+		if (*c == '\a')
+		{
+			++c;
+			if (*c == '-')
+				++c;
+			continue;
+		}
+		result.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*c))));
+	}
+	return result;
+}
+
+static bool CanUseCaseInsensitiveVariant(const std::string& trigger)
+{
+	return trigger.find("${") == std::string::npos
+		&& trigger.find('|') == std::string::npos;
+}
+
+static void RegisterTriggerVariant(const std::string& name, const std::string& trigger, bool generatedVariant)
 {
 	if (!pEventsEvent || name.length() >= MY_MAX_STRING || trigger.empty())
 		return;
@@ -318,7 +406,22 @@ static void AddTrigger(std::string&& name, std::string&& trigger)
 
 	s_eventTriggers.emplace(std::piecewise_construct,
 		std::forward_as_tuple(id),
-		std::forward_as_tuple(std::move(name), std::move(trigger)));
+		std::forward_as_tuple(std::string(name), std::string(trigger), generatedVariant));
+}
+
+static void AddTrigger(std::string&& name, std::string&& trigger)
+{
+	if (!pEventsEvent || name.length() >= MY_MAX_STRING || trigger.empty())
+		return;
+
+	RegisterTriggerVariant(name, trigger, false);
+
+	if (CanUseCaseInsensitiveVariant(trigger))
+	{
+		std::string lowerTrigger = LowerCopy(trigger);
+		if (lowerTrigger != trigger)
+			RegisterTriggerVariant(name, lowerTrigger, true);
+	}
 }
 
 static void LoadMyEvents()
@@ -363,6 +466,42 @@ static void LoadMyEvents(std::string_view name)
 	}
 }
 
+static void FeedEventLine(const char* line, const char* source)
+{
+	if (ShuttingDown || !EventsActive || !pEventsEvent || !line || !line[0] || gGameState != GAMESTATE_INGAME)
+		return;
+
+	char szLine[MAX_STRING] = { 0 };
+	strncpy_s(szLine, line, _TRUNCATE);
+
+	const std::string lineKey = EventLineKey(szLine);
+	const uint64_t now = MQGetTickCount64();
+	if (LastFedLine == lineKey && now - LastFedLineTime < 500)
+	{
+		if (DEBUGGING)
+			WriteChatf("MQ2Events::%s: skipped duplicate '%s'", source, szLine);
+		return;
+	}
+
+	LastFedLine = lineKey;
+	LastFedLineTime = now;
+	CurrentFeedToken = NextFeedToken++;
+
+	if (DEBUGGING)
+		WriteChatf("MQ2Events::%s: Feed '%s'", source, szLine);
+
+	pEventsEvent->Feed(szLine);
+
+	std::string lowerLine = LowerCopy(szLine);
+	if (lowerLine != szLine)
+	{
+		char lowerBuffer[MAX_STRING] = { 0 };
+		strncpy_s(lowerBuffer, lowerLine.c_str(), _TRUNCATE);
+		if (DEBUGGING)
+			WriteChatf("MQ2Events::%s: Feed lowercase variant '%s'", source, lowerBuffer);
+		pEventsEvent->Feed(lowerBuffer);
+	}
+}
 
 static bool dataTriggerVar1(const char* szIndex, MQTypeVar& Ret)
 {
@@ -431,8 +570,7 @@ PLUGIN_API void InitializePlugin()
 {
 	ShuttingDown = false;
 	EventsActive = false;
-	EventCommandReady = false;
-	EventCommandBuffer.clear();
+	ClearCommandQueue();
 
 	pEventsEvent = new Blech('#', '|', MQ2DataVariableLookup);
 
@@ -463,8 +601,7 @@ PLUGIN_API void ShutdownPlugin()
 {
 	ShuttingDown = true;
 	EventsActive = false;
-	EventCommandReady = false;
-	EventCommandBuffer.clear();
+	ClearCommandQueue();
 
 	ClearTriggers();
 
@@ -489,11 +626,14 @@ PLUGIN_API void OnPulse()
 {
 	if (!ShuttingDown && EventCommandReady && gGameState == GAMESTATE_INGAME && EventsActive)
 	{
+		while (!EventCommandQueue.empty())
+		{
+			std::string command = std::move(EventCommandQueue.front());
+			EventCommandQueue.pop();
+			EzCommand(command.c_str());
+		}
 		EventCommandReady = false;
-
-		std::string command = std::move(EventCommandBuffer);
 		EventCommandBuffer.clear();
-		EzCommand(command.c_str());
 	}
 }
 
@@ -513,24 +653,18 @@ PLUGIN_API void SetGameState(DWORD GameState)
 	if (GameState == GAMESTATE_CHARSELECT)
 	{
 		ClearTriggers();
-		EventCommandReady = false;
-		EventCommandBuffer.clear();
+		ClearCommandQueue();
 		InitOnce = true;
 	}
 }
 
 PLUGIN_API DWORD OnIncomingChat(const char* Line, DWORD Color)
 {
-	if (!ShuttingDown && gbInZone && EventsActive && pEventsEvent && Line)
-	{
-		char szLine[MAX_STRING] = { 0 };
-		strncpy_s(szLine, Line, _TRUNCATE);
-
-		if (DEBUGGING)
-			WriteChatf("MQ2Events::OnIncomingChat: Feed '%s'", Line);
-
-		pEventsEvent->Feed(szLine);
-	}
-
+	FeedEventLine(Line, "OnIncomingChat");
 	return 0;
+}
+
+PLUGIN_API void OnWriteChatColor(const char* Line, int Color, int Filter)
+{
+	FeedEventLine(Line, "OnWriteChatColor");
 }
