@@ -2,7 +2,7 @@
 // ini driven events plugin
 //
 // commands:
-//    /event <load|delete <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|list>
+//    /event <load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|list>
 //
 // variables:
 //    EventArg1  these are set acording to last event triggered and correspond to #1# .. #9#
@@ -57,7 +57,8 @@ Blech* pEventsEvent = nullptr;
 bool InitOnce = true;
 bool DEBUGGING = false;
 bool EventCommandReady = false;
-bool EventsActive = true;
+bool EventsActive = false;
+bool ShuttingDown = false;
 std::string EventCommandBuffer;
 unsigned int eventID;
 
@@ -97,7 +98,10 @@ static void EventsDebug(PlayerClient*, const char* Cmd)
 
 static unsigned int CALLBACK MQ2DataVariableLookup(char * VarName, char * Value, size_t ValueLen)
 {
-	strcpy_s(Value, ValueLen, VarName);
+	if (!Value || ValueLen == 0)
+		return 0;
+
+	strncpy_s(Value, ValueLen, VarName ? VarName : "", _TRUNCATE);
 	if (!pLocalPC)
 		return static_cast<unsigned int>(strlen(Value));
 	return static_cast<unsigned int>(strlen(ParseMacroParameter(Value, ValueLen)));
@@ -127,6 +131,12 @@ static void EventCommand(PlayerClient*, const char* szLine)
 
 	if (ci_equals(Arg1, "on"))
 	{
+		if (InitOnce)
+		{
+			LoadMyEvents();
+			InitOnce = false;
+		}
+
 		WriteChatColor("MQ2Events::Events enabled", USERCOLOR_TELL);
 		EventsActive = true;
 		return;
@@ -141,6 +151,7 @@ static void EventCommand(PlayerClient*, const char* szLine)
 	{
 		WriteChatColor("MQ2Events::Reloading INI", USERCOLOR_TELL);
 		LoadMyEvents();
+		InitOnce = false;
 	}
 	else if (ci_equals(Arg1, "add"))
 	{
@@ -168,6 +179,29 @@ static void EventCommand(PlayerClient*, const char* szLine)
 
 		WritePrivateProfileString(Arg2, nullptr, nullptr, INIFileName);
 		DeleteTrigger(Arg2);
+	}
+	else if (ci_equals(Arg1, "enable") || ci_equals(Arg1, "disable"))
+	{
+		if (strlen(Arg2) >= MY_MAX_STRING)
+		{
+			WriteChatf("Event name too long. Must be < %d characters.", MY_MAX_STRING);
+			return;
+		}
+
+		if (!Arg2[0])
+		{
+			WriteChatColor("MQ2Events::Usage: /event enable|disable <name>", CONCOLOR_YELLOW);
+			return;
+		}
+
+		const bool enabled = ci_equals(Arg1, "enable");
+		WritePrivateProfileString(Arg2, "enabled", enabled ? "1" : "0", INIFileName);
+		if (enabled)
+			LoadMyEvents(Arg2);
+		else
+			DeleteTrigger(Arg2);
+
+		WriteChatColorf("MQ2Events::[%s] %s", USERCOLOR_TELL, Arg2, enabled ? "enabled" : "disabled");
 	}
 	else if (ci_equals(Arg1, "settrigger"))
 	{
@@ -206,7 +240,7 @@ static void EventCommand(PlayerClient*, const char* szLine)
 	}
 	else
 	{
-		WriteChatColor("MQ2Events::Usage: /event <off|on|load|delete <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|list>", CONCOLOR_YELLOW);
+		WriteChatColor("MQ2Events::Usage: /event <off|on|load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|list>", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Adds Variables ${EventArg1..9} that correspond with #1#..#9# in trigger text", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: event = enrage", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: triggertext = |${Target.DisplayName}| has become ENRAGED#2#", CONCOLOR_YELLOW);
@@ -250,18 +284,19 @@ void CALLBACK MyEvent(unsigned int ID, void*, PBLECHVALUE pValues)
 
 static void ClearTriggers()
 {
-	for (const auto& [id, trigger] : s_eventTriggers)
-	{
-		DebugSpewAlways("unloading trigger [%s] #%u", trigger.name.c_str(), id);
-
-		pEventsEvent->RemoveEvent(id);
-	}
-
 	s_eventTriggers.clear();
+
+	if (pEventsEvent)
+	{
+		pEventsEvent->Reset();
+	}
 }
 
 static void DeleteTrigger(std::string_view name)
 {
+	if (!pEventsEvent)
+		return;
+
 	for (auto iter = s_eventTriggers.begin(); iter != s_eventTriggers.end(); ++iter)
 	{
 		if (ci_equals(iter->second.name, name))
@@ -276,7 +311,7 @@ static void DeleteTrigger(std::string_view name)
 
 static void AddTrigger(std::string&& name, std::string&& trigger)
 {
-	if (name.length() >= MY_MAX_STRING)
+	if (!pEventsEvent || name.length() >= MY_MAX_STRING || trigger.empty())
 		return;
 
 	unsigned int id = pEventsEvent->AddEvent(trigger.c_str(), MyEvent, nullptr);
@@ -299,6 +334,9 @@ static void LoadMyEvents()
 		}
 		else if (!ci_equals(sectionName, "Settings"))
 		{
+			if (GetPrivateProfileInt(sectionName, "enabled", 1, INIFileName) == 0)
+				continue;
+
 			std::string trigger = GetPrivateProfileString(sectionName, "trigger", "", INIFileName);
 			if (!trigger.empty())
 			{
@@ -314,6 +352,9 @@ static void LoadMyEvents(std::string_view name)
 	DeleteTrigger(name);
 
 	std::string eventName{ name };
+	if (GetPrivateProfileInt(eventName, "enabled", 1, INIFileName) == 0)
+		return;
+
 	std::string trigger = GetPrivateProfileString(eventName, "trigger", "", INIFileName);
 
 	if (!trigger.empty())
@@ -367,7 +408,7 @@ static bool dataTriggerVar6(const char* szIndex, MQTypeVar& Ret)
 
 static bool dataTriggerVar7(const char* szIndex, MQTypeVar& Ret)
 {
-	Ret.Ptr = &TriggerVar[6];
+	Ret.Ptr = TriggerVar[6];
 	Ret.Type = mq::datatypes::pStringType;
 	return true;
 }
@@ -388,6 +429,11 @@ static bool dataTriggerVar9(const char* szIndex, MQTypeVar& Ret)
 
 PLUGIN_API void InitializePlugin()
 {
+	ShuttingDown = false;
+	EventsActive = false;
+	EventCommandReady = false;
+	EventCommandBuffer.clear();
+
 	pEventsEvent = new Blech('#', '|', MQ2DataVariableLookup);
 
 	AddCommand("/event", EventCommand);
@@ -403,12 +449,24 @@ PLUGIN_API void InitializePlugin()
 	AddMQ2Data("EventArg9", dataTriggerVar9);
 
 	Update_INIFileName();
+
+	if (gGameState == GAMESTATE_INGAME)
+	{
+		LoadMyEvents();
+		InitOnce = false;
+	}
+
+	WriteChatColor("MQ2Events::Loaded disabled. Use /event on to enable events.", USERCOLOR_TELL);
 }
 
 PLUGIN_API void ShutdownPlugin()
 {
-	delete pEventsEvent;
-	pEventsEvent = nullptr;
+	ShuttingDown = true;
+	EventsActive = false;
+	EventCommandReady = false;
+	EventCommandBuffer.clear();
+
+	ClearTriggers();
 
 	RemoveCommand("/event");
 	RemoveCommand("/eventdebug");
@@ -422,24 +480,29 @@ PLUGIN_API void ShutdownPlugin()
 	RemoveMQ2Data("EventArg8");
 	RemoveMQ2Data("EventArg9");
 
-	ClearTriggers();
+	delete pEventsEvent;
+	pEventsEvent = nullptr;
 }
 
 // This is called every time MQ pulses
 PLUGIN_API void OnPulse()
 {
-	if (EventCommandReady && gGameState == GAMESTATE_INGAME && EventsActive)
+	if (!ShuttingDown && EventCommandReady && gGameState == GAMESTATE_INGAME && EventsActive)
 	{
 		EventCommandReady = false;
 
-		EzCommand(EventCommandBuffer.c_str());
+		std::string command = std::move(EventCommandBuffer);
 		EventCommandBuffer.clear();
+		EzCommand(command.c_str());
 	}
 }
 
 PLUGIN_API void SetGameState(DWORD GameState)
 {
 	Update_INIFileName();
+
+	if (ShuttingDown)
+		return;
 
 	if (GameState == GAMESTATE_INGAME && InitOnce)
 	{
@@ -449,16 +512,19 @@ PLUGIN_API void SetGameState(DWORD GameState)
 
 	if (GameState == GAMESTATE_CHARSELECT)
 	{
+		ClearTriggers();
+		EventCommandReady = false;
+		EventCommandBuffer.clear();
 		InitOnce = true;
 	}
 }
 
 PLUGIN_API DWORD OnIncomingChat(const char* Line, DWORD Color)
 {
-	if (gbInZone && pEventsEvent)
+	if (!ShuttingDown && gbInZone && EventsActive && pEventsEvent && Line)
 	{
 		char szLine[MAX_STRING] = { 0 };
-		strcpy_s(szLine, Line);
+		strncpy_s(szLine, Line, _TRUNCATE);
 
 		if (DEBUGGING)
 			WriteChatf("MQ2Events::OnIncomingChat: Feed '%s'", Line);

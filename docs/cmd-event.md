@@ -28,5 +28,17 @@ Adds, lists, deletes, and controls all events
 | `setcommand <name> <command text>` | creates a custom command, will need to add a trigger to this &lt;name&gt; for it to work |
 | `load` | reloads the INI file |
 | `delete <name>` | deletes the named event |
+| `enable <name>` | enables the named event and reloads it |
+| `disable <name>` | disables the named event without deleting it |
 | `on|off` | turns all events on or off |
 | `list` | lists all events |
+
+## Lua GUI
+
+MQ2Events also includes an optional Lua/ImGui editor:
+
+```eqcommand
+/lua run mq2events
+```
+
+The GUI can add, delete, edit, enable, disable, save, and reload events from the current MQ2Events INI.
