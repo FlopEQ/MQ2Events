@@ -19,7 +19,7 @@
   - enable or disable individual events
   - delete events with a confirmation popup
   - save and reload MQ2Events
-  - toggle global MQ2Events on or off
+  - start or stop global MQ2Events explicitly
 
 ### Changed
 
@@ -56,3 +56,4 @@ Individual events may be enabled in the INI, but MQ2Events still has a global of
 /event on
 ```
 
+Closing the Lua GUI does not turn events off. Use the GUI's `Stop Events` button or `/event off` when you want to disable event firing.

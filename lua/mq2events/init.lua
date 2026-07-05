@@ -11,7 +11,6 @@ local search = ''
 local newName = ''
 local statusText = ''
 local pendingDelete = nil
-local globalEventsOn = false
 
 local function safeCall(fn, fallback)
     local ok, value = pcall(fn)
@@ -224,10 +223,19 @@ local function drawTopBar()
     if ImGui.Button('Save + Reload') then saveAndReload() end
 
     ImGui.SameLine()
-    if ImGui.Button(globalEventsOn and 'Global OFF' or 'Global ON') then
-        globalEventsOn = not globalEventsOn
-        mq.cmd(globalEventsOn and '/event on' or '/event off')
+    if ImGui.Button('Start Events') then
+        mq.cmd('/event on')
+        statusText = 'Global MQ2Events enabled. Closing this GUI will not disable events.'
     end
+
+    ImGui.SameLine()
+    if ImGui.Button('Stop Events') then
+        mq.cmd('/event off')
+        statusText = 'Global MQ2Events disabled.'
+    end
+
+    ImGui.SameLine()
+    ImGui.TextDisabled('Closing this window does not turn events off.')
 end
 
 local function drawEventList()
