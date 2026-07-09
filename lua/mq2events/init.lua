@@ -86,7 +86,7 @@ local function loadEvents()
         local section = line:match('^%s*%[([^%]]+)%]%s*$')
         if section then
             if section:lower() ~= 'settings' then
-                current = { name = section, enabled = true, trigger = '', command = '' }
+                current = { name = section, enabled = true, trigger = '', command = '', cooldown = 0 }
                 table.insert(events, current)
             else
                 current = nil
@@ -102,6 +102,8 @@ local function loadEvents()
                     current.trigger = value
                 elseif key == 'command' then
                     current.command = value
+                elseif key == 'cooldown' then
+                    current.cooldown = math.max(0, tonumber(value) or 0)
                 end
             end
         end
@@ -126,7 +128,8 @@ local function writeEvents()
         f:write(('[%s]\n'):format(event.name))
         f:write(('enabled=%s\n'):format(event.enabled and '1' or '0'))
         f:write(('trigger=%s\n'):format(event.trigger or ''))
-        f:write(('command=%s\n\n'):format(event.command or ''))
+        f:write(('command=%s\n'):format(event.command or ''))
+        f:write(('cooldown=%d\n\n'):format(math.max(0, tonumber(event.cooldown) or 0)))
     end
     f:close()
     statusText = ('Saved %s'):format(iniName)
@@ -163,7 +166,7 @@ local function addEvent()
         end
     end
 
-    table.insert(events, { name = name, enabled = true, trigger = '', command = '' })
+    table.insert(events, { name = name, enabled = true, trigger = '', command = '', cooldown = 0 })
     sortEvents()
     for i, event in ipairs(events) do
         if event.name == name then selected = i break end
@@ -296,6 +299,16 @@ local function drawEditor()
     end
 
     ImGui.Separator()
+
+    ImGui.SetNextItemWidth(120)
+    local cooldown = math.max(0, tonumber(event.cooldown) or 0)
+    local newCooldown, cooldownChanged = ImGui.InputInt('Cooldown seconds##cooldown', cooldown, 1, 10)
+    if cooldownChanged then
+        event.cooldown = math.max(0, newCooldown or 0)
+    end
+    ImGui.SameLine()
+    ImGui.TextDisabled('0 = no cooldown')
+
     ImGui.TextWrapped('Trigger text')
     event.trigger = ImGui.InputTextMultiline('##trigger', event.trigger or '', -1, 92)
 

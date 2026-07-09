@@ -2,7 +2,7 @@
 // ini driven events plugin
 //
 // commands:
-//    /event <load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|list>
+//    /event <load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|setcooldown <name> <seconds>|list>
 //
 // variables:
 //    EventArg1  these are set acording to last event triggered and correspond to #1# .. #9#
@@ -19,6 +19,7 @@
 // [eventname]
 // trigger=trigger text
 // command=command to execute when triggered
+// cooldown=seconds before this event can trigger again
 //
 // ini example entries
 // [enrage]
@@ -88,6 +89,13 @@ struct EventTrigger
 };
 std::map<int, EventTrigger> s_eventTriggers;
 std::map<std::string, uint64_t> s_eventLastQueuedByName;
+std::map<std::string, uint64_t> s_eventLastQueuedTimeByName;
+
+static uint64_t GetEventCooldownMs(const std::string& name)
+{
+	const int cooldownSeconds = GetPrivateProfileInt(name, "cooldown", 0, INIFileName);
+	return cooldownSeconds > 0 ? static_cast<uint64_t>(cooldownSeconds) * 1000 : 0;
+}
 
 static void ClearCommandQueue()
 {
@@ -188,6 +196,7 @@ static void EventCommand(PlayerClient*, const char* szLine)
 
 		WritePrivateProfileString(Arg2, "trigger", "", INIFileName);
 		WritePrivateProfileString(Arg2, "command", "", INIFileName);
+		WritePrivateProfileString(Arg2, "cooldown", "0", INIFileName);
 		DeleteTrigger(Arg2); // Overwrote any existing trigger, so remove until new values exist
 	}
 	else if (!_strnicmp(Arg1, "delete", 6))
@@ -252,6 +261,25 @@ static void EventCommand(PlayerClient*, const char* szLine)
 		WritePrivateProfileString(Arg2, "command", Arg3, INIFileName);
 		LoadMyEvents(Arg2);
 	}
+	else if (ci_equals(Arg1, "setcooldown"))
+	{
+		if (strlen(Arg2) >= MY_MAX_STRING)
+		{
+			WriteChatf("Event name too long. Must be < %d characters.", MY_MAX_STRING);
+			return;
+		}
+
+		if (!Arg2[0] || !Arg3[0])
+		{
+			WriteChatColor("MQ2Events::Usage: /event setcooldown <name> <seconds>", CONCOLOR_YELLOW);
+			return;
+		}
+
+		const int cooldownSeconds = std::max(0, GetIntFromString(Arg3, 0));
+		WriteChatColorf("MQ2Events::Setting [%s] Cooldown == %d seconds", USERCOLOR_TELL, Arg2, cooldownSeconds);
+
+		WritePrivateProfileInt(Arg2, "cooldown", cooldownSeconds, INIFileName);
+	}
 	else if (ci_equals(Arg1, "list"))
 	{
 		int count = 1;
@@ -262,18 +290,23 @@ static void EventCommand(PlayerClient*, const char* szLine)
 		{
 			if (trigger.generatedVariant)
 				continue;
-			WriteChatColorf("MQ2Events::Trigger %u--%s == %s", USERCOLOR_TELL, count++, trigger.name.c_str(), trigger.trigger.c_str());
+			const int cooldownSeconds = GetPrivateProfileInt(trigger.name, "cooldown", 0, INIFileName);
+			if (cooldownSeconds > 0)
+				WriteChatColorf("MQ2Events::Trigger %u--%s == %s cooldown=%d", USERCOLOR_TELL, count++, trigger.name.c_str(), trigger.trigger.c_str(), cooldownSeconds);
+			else
+				WriteChatColorf("MQ2Events::Trigger %u--%s == %s", USERCOLOR_TELL, count++, trigger.name.c_str(), trigger.trigger.c_str());
 		}
 		if (count == 1)
 			WriteChatColor("MQ2Events::No active triggers are loaded.", USERCOLOR_TELL);
 	}
 	else
 	{
-		WriteChatColor("MQ2Events::Usage: /event <off|on|load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|list>", CONCOLOR_YELLOW);
+		WriteChatColor("MQ2Events::Usage: /event <off|on|load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|setcooldown <name> <seconds>|list>", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Adds Variables ${EventArg1..9} that correspond with #1#..#9# in trigger text", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: event = enrage", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: triggertext = |${Target.DisplayName}| has become ENRAGED#2#", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: commandtext = /attack off", CONCOLOR_YELLOW);
+		WriteChatColor("MQ2Events::Example: cooldown = 10", CONCOLOR_YELLOW);
 	}
 }
 
@@ -320,11 +353,28 @@ void CALLBACK MyEvent(unsigned int ID, void*, PBLECHVALUE pValues)
 			return;
 		}
 
+		const uint64_t cooldownMs = GetEventCooldownMs(iter->second.name);
+		if (cooldownMs > 0)
+		{
+			const uint64_t now = MQGetTickCount64();
+			auto lastQueuedTime = s_eventLastQueuedTimeByName.find(iter->second.name);
+			if (lastQueuedTime != s_eventLastQueuedTimeByName.end() && now - lastQueuedTime->second < cooldownMs)
+			{
+				if (DEBUGGING)
+				{
+					const uint64_t remainingMs = cooldownMs - (now - lastQueuedTime->second);
+					WriteChatf("MQ2Events::MyEvent(): Event [%s] is on cooldown for %llu more ms.", iter->second.name.c_str(), static_cast<unsigned long long>(remainingMs));
+				}
+				return;
+			}
+		}
+
 		EventCommandBuffer = GetPrivateProfileString(iter->second.name, "command", "", INIFileName);
 		if (!EventCommandBuffer.empty())
 		{
 			iter->second.lastQueuedToken = CurrentFeedToken;
 			s_eventLastQueuedByName[iter->second.name] = CurrentFeedToken;
+			s_eventLastQueuedTimeByName[iter->second.name] = MQGetTickCount64();
 			EventCommandQueue.push(EventCommandBuffer);
 			EventCommandReady = true;
 		}
@@ -335,6 +385,7 @@ static void ClearTriggers()
 {
 	s_eventTriggers.clear();
 	s_eventLastQueuedByName.clear();
+	s_eventLastQueuedTimeByName.clear();
 
 	if (pEventsEvent)
 	{
