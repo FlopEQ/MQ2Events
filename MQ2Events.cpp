@@ -48,7 +48,7 @@
 #include <mq/Plugin.h>
 
 PreSetup("MQ2Events");
-PLUGIN_VERSION(2.2);
+PLUGIN_VERSION(2.3);
 
 static void LoadMyEvents();
 static void LoadMyEvents(std::string_view name);
@@ -71,18 +71,24 @@ std::string LastFedLine;
 uint64_t LastFedLineTime = 0;
 uint64_t NextFeedToken = 1;
 uint64_t CurrentFeedToken = 0;
+std::string CurrentFedLine;
 unsigned int eventID;
 
 struct EventTrigger
 {
 	std::string name;
 	std::string trigger;
+	std::string standalonePhrase;
+	std::string standalonePrefix;
 	bool generatedVariant = false;
 	uint64_t lastQueuedToken = 0;
 
-	EventTrigger(std::string&& name, std::string&& trigger, bool generatedVariant = false)
+	EventTrigger(std::string&& name, std::string&& trigger, bool generatedVariant = false,
+		std::string&& standalonePhrase = {}, std::string&& standalonePrefix = {})
 		: name(std::move(name))
 		, trigger(std::move(trigger))
+		, standalonePhrase(std::move(standalonePhrase))
+		, standalonePrefix(std::move(standalonePrefix))
 		, generatedVariant(generatedVariant)
 	{
 	}
@@ -90,6 +96,8 @@ struct EventTrigger
 std::map<int, EventTrigger> s_eventTriggers;
 std::map<std::string, uint64_t> s_eventLastQueuedByName;
 std::map<std::string, uint64_t> s_eventLastQueuedTimeByName;
+
+static bool TriggerPassesValidation(const EventTrigger& trigger);
 
 static uint64_t GetEventCooldownMs(const std::string& name)
 {
@@ -353,6 +361,13 @@ void CALLBACK MyEvent(unsigned int ID, void*, PBLECHVALUE pValues)
 			return;
 		}
 
+		if (!TriggerPassesValidation(iter->second))
+		{
+			if (DEBUGGING)
+				WriteChatf("MQ2Events::MyEvent(): Event [%s] matched generated trigger but failed standalone phrase validation.", iter->second.name.c_str());
+			return;
+		}
+
 		const uint64_t cooldownMs = GetEventCooldownMs(iter->second.name);
 		if (cooldownMs > 0)
 		{
@@ -448,7 +463,101 @@ static bool CanUseCaseInsensitiveVariant(const std::string& trigger)
 		&& trigger.find('|') == std::string::npos;
 }
 
-static void RegisterTriggerVariant(const std::string& name, const std::string& trigger, bool generatedVariant)
+static bool IsTokenChar(char c)
+{
+	const unsigned char ch = static_cast<unsigned char>(c);
+	return std::isalnum(ch) || ch == '_';
+}
+
+static bool HasNumberedEventArg(std::string_view trigger)
+{
+	for (int i = 1; i <= NUM_EVENT_ARGS; ++i)
+	{
+		const char argToken[] = { '#', static_cast<char>('0' + i), '#', 0 };
+		if (trigger.find(argToken) != std::string_view::npos)
+			return true;
+	}
+
+	return false;
+}
+
+static bool HasTokenChar(std::string_view text)
+{
+	return std::any_of(text.begin(), text.end(), IsTokenChar);
+}
+
+static bool FindStandalonePhraseAfterPrefix(std::string_view line, std::string_view prefix, std::string_view phrase)
+{
+	if (prefix.empty() || phrase.empty())
+		return true;
+
+	const std::string lowerLine = LowerCopy(line);
+	const std::string lowerPrefix = LowerCopy(prefix);
+	const std::string lowerPhrase = LowerCopy(phrase);
+
+	const size_t prefixPos = lowerLine.find(lowerPrefix);
+	if (prefixPos == std::string::npos)
+		return false;
+
+	size_t pos = prefixPos + lowerPrefix.length();
+	while ((pos = lowerLine.find(lowerPhrase, pos)) != std::string::npos)
+	{
+		const size_t afterPos = pos + lowerPhrase.length();
+		const bool leftBoundary = pos == 0 || !IsTokenChar(lowerLine[pos - 1]);
+		const bool rightBoundary = afterPos >= lowerLine.length() || !IsTokenChar(lowerLine[afterPos]);
+
+		if (leftBoundary && rightBoundary)
+			return true;
+
+		++pos;
+	}
+
+	return false;
+}
+
+static bool TriggerPassesValidation(const EventTrigger& trigger)
+{
+	if (trigger.standalonePhrase.empty())
+		return true;
+
+	return FindStandalonePhraseAfterPrefix(CurrentFedLine, trigger.standalonePrefix, trigger.standalonePhrase);
+}
+
+static bool BuildQuotedChatPhraseVariant(const std::string& trigger, std::string& variant, std::string& phrase, std::string& prefix)
+{
+	if (!CanUseCaseInsensitiveVariant(trigger) || HasNumberedEventArg(trigger))
+		return false;
+
+	constexpr std::string_view oocMarker = "says out of character, '";
+	const std::string lowerTrigger = LowerCopy(trigger);
+	const size_t markerPos = lowerTrigger.find(oocMarker);
+	if (markerPos == std::string::npos)
+		return false;
+
+	const size_t phraseStart = markerPos + oocMarker.length();
+	if (phraseStart >= trigger.length() || trigger.compare(phraseStart, 3, "#*#") == 0)
+		return false;
+
+	const size_t wildcardPos = trigger.find("#*#", phraseStart);
+	if (wildcardPos == std::string::npos || wildcardPos + 3 != trigger.length())
+		return false;
+
+	if (trigger.find('#', phraseStart) != wildcardPos)
+		return false;
+
+	phrase = trigger.substr(phraseStart, wildcardPos - phraseStart);
+	if (phrase.empty() || !HasTokenChar(phrase))
+		return false;
+
+	prefix = std::string(oocMarker);
+	variant = trigger.substr(0, phraseStart);
+	variant += "#*#";
+	variant += trigger.substr(phraseStart);
+	return variant != trigger;
+}
+
+static void RegisterTriggerVariant(const std::string& name, const std::string& trigger, bool generatedVariant,
+	const std::string& standalonePhrase = {}, const std::string& standalonePrefix = {})
 {
 	if (!pEventsEvent || name.length() >= MY_MAX_STRING || trigger.empty())
 		return;
@@ -457,7 +566,17 @@ static void RegisterTriggerVariant(const std::string& name, const std::string& t
 
 	s_eventTriggers.emplace(std::piecewise_construct,
 		std::forward_as_tuple(id),
-		std::forward_as_tuple(std::string(name), std::string(trigger), generatedVariant));
+		std::forward_as_tuple(std::string(name), std::string(trigger), generatedVariant,
+			std::string(standalonePhrase), std::string(standalonePrefix)));
+}
+
+static void RegisterQuotedChatPhraseVariant(const std::string& name, const std::string& trigger)
+{
+	std::string variant;
+	std::string phrase;
+	std::string prefix;
+	if (BuildQuotedChatPhraseVariant(trigger, variant, phrase, prefix))
+		RegisterTriggerVariant(name, variant, true, phrase, prefix);
 }
 
 static void AddTrigger(std::string&& name, std::string&& trigger)
@@ -466,12 +585,16 @@ static void AddTrigger(std::string&& name, std::string&& trigger)
 		return;
 
 	RegisterTriggerVariant(name, trigger, false);
+	RegisterQuotedChatPhraseVariant(name, trigger);
 
 	if (CanUseCaseInsensitiveVariant(trigger))
 	{
 		std::string lowerTrigger = LowerCopy(trigger);
 		if (lowerTrigger != trigger)
+		{
 			RegisterTriggerVariant(name, lowerTrigger, true);
+			RegisterQuotedChatPhraseVariant(name, lowerTrigger);
+		}
 	}
 }
 
@@ -541,6 +664,7 @@ static void FeedEventLine(const char* line, const char* source)
 	if (DEBUGGING)
 		WriteChatf("MQ2Events::%s: Feed '%s'", source, szLine);
 
+	CurrentFedLine = szLine;
 	pEventsEvent->Feed(szLine);
 
 	std::string lowerLine = LowerCopy(szLine);
@@ -550,6 +674,7 @@ static void FeedEventLine(const char* line, const char* source)
 		strncpy_s(lowerBuffer, lowerLine.c_str(), _TRUNCATE);
 		if (DEBUGGING)
 			WriteChatf("MQ2Events::%s: Feed lowercase variant '%s'", source, lowerBuffer);
+		CurrentFedLine = lowerBuffer;
 		pEventsEvent->Feed(lowerBuffer);
 	}
 }

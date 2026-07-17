@@ -1,5 +1,12 @@
 # MQ2Events Patch Notes
 
+## 2026-07-17 - Standalone OOC phrase matching
+
+### Changed
+
+- OOC triggers that begin at the start of the quoted message, such as `#*#says out of character, 'CC#*#`, now also match the same phrase later in that OOC message when it appears as a standalone phrase.
+- The generated OOC phrase match remains case-tolerant for simple triggers and rejects embedded word matches such as `succor`, `succeed`, and `ccpls`.
+
 ## 2026-07-05 - Safer startup, per-event toggles, and Lua GUI
 
 ### Added

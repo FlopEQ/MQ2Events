@@ -63,6 +63,16 @@ Here's a simple example:
 ;this is the command that's run, a little emote that includes the mob's name.
 ```
 
+OOC triggers that start at the beginning of the quoted message also match the same phrase later in that OOC message, as long as the phrase is standalone. For example:
+
+```ini
+[campcheck]
+trigger=#*#says out of character, 'CC#*#
+command=/ooc campname
+```
+
+This matches `CC pls` and `can i get a cc pls`, but does not match words like `succor`, `succeed`, or `ccpls`.
+
 ## Examples
 
 The triggers, **#1#** through **#9#**, act as a wildcard and will take any text that appears in their place and writes it to the corresponding TLO, **${EventArg1}** through **${EventArg9}**. For example, if the text is:
