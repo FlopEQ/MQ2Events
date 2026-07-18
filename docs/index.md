@@ -52,6 +52,12 @@ The settings are found in MQ2Events_CharacterName.ini, though they can be added 
 
 You can also use a "generic" MQ2Events.ini
 
+Open the native event manager with:
+
+```eqcommand
+/event gui
+```
+
 Here's a simple example:
 
 ```ini

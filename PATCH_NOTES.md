@@ -1,5 +1,14 @@
 # MQ2Events Patch Notes
 
+## 2026-07-17 - Native event manager
+
+### Changed
+
+- Moved the MQ2Events manager UI into the plugin as a native ImGui window.
+- Added `/event gui`, `/event manager`, and `/mq2events` to open the native event manager.
+- Removed the Lua manager/launcher; use `/event gui` or `/mq2events` instead.
+- Added plugin-specific ImGui IDs so a still-running legacy Lua manager cannot merge its controls into the native manager window.
+
 ## 2026-07-17 - Standalone OOC phrase matching
 
 ### Changed
@@ -7,18 +16,12 @@
 - OOC triggers that begin at the start of the quoted message, such as `#*#says out of character, 'CC#*#`, now also match the same phrase later in that OOC message when it appears as a standalone phrase.
 - The generated OOC phrase match remains case-tolerant for simple triggers and rejects embedded word matches such as `succor`, `succeed`, and `ccpls`.
 
-## 2026-07-05 - Safer startup, per-event toggles, and Lua GUI
+## 2026-07-05 - Safer startup, per-event toggles, and manager UI
 
 ### Added
 
-- Added a Lua/ImGui event manager at `lua/mq2events/init.lua`.
-- Run the GUI with:
-
-  ```eqcommand
-  /lua run mq2events
-  ```
-
-- The GUI can:
+- Added an event manager UI.
+- The manager can:
   - edit the shared `MQ2Events.ini` or the current character's `MQ2Events_<Character>.ini`
   - add new events
   - edit trigger text

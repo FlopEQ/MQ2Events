@@ -31,14 +31,21 @@ Adds, lists, deletes, and controls all events
 | `enable <name>` | enables the named event and reloads it |
 | `disable <name>` | disables the named event without deleting it |
 | `on|off` | turns all events on or off |
+| `gui` or `manager` | opens the native MQ2Events manager |
 | `list` | lists all events |
 
-## Lua GUI
+## Event Manager
 
-MQ2Events also includes an optional Lua/ImGui editor:
+MQ2Events includes a native ImGui editor:
 
 ```eqcommand
-/lua run mq2events
+/event gui
 ```
 
-The GUI can add, delete, edit, enable, disable, save, and reload events from the current MQ2Events INI.
+You can also use:
+
+```eqcommand
+/mq2events
+```
+
+The manager can add, delete, edit, enable, disable, save, and reload events from the shared or character MQ2Events INI.

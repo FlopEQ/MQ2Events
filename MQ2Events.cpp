@@ -2,7 +2,8 @@
 // ini driven events plugin
 //
 // commands:
-//    /event <load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|setcooldown <name> <seconds>|list>
+//    /event <gui|load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|setcooldown <name> <seconds>|list>
+//    /mq2events
 //
 // variables:
 //    EventArg1  these are set acording to last event triggered and correspond to #1# .. #9#
@@ -42,17 +43,25 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <map>
 #include <queue>
+#include <string>
+#include <vector>
 
 #include <mq/Plugin.h>
+#include "imgui/imgui.h"
+#include "imgui/misc/cpp/imgui_stdlib.h"
+#include <fmt/format.h>
 
 PreSetup("MQ2Events");
-PLUGIN_VERSION(2.3);
+PLUGIN_VERSION(2.5);
 
 static void LoadMyEvents();
 static void LoadMyEvents(std::string_view name);
 static void DeleteTrigger(std::string_view name);
+static void OpenEventManager();
+static void EventManagerCommand(PlayerClient*, const char*);
 
 constexpr auto MY_MAX_STRING = 25;
 constexpr int NUM_EVENT_ARGS = 9;
@@ -98,6 +107,26 @@ std::map<std::string, uint64_t> s_eventLastQueuedByName;
 std::map<std::string, uint64_t> s_eventLastQueuedTimeByName;
 
 static bool TriggerPassesValidation(const EventTrigger& trigger);
+
+struct GuiEvent
+{
+	std::string name;
+	bool enabled = true;
+	std::string trigger;
+	std::string command;
+	int cooldown = 0;
+};
+
+bool ShowEventManager = false;
+bool GuiEventsLoaded = false;
+std::vector<GuiEvent> GuiEvents;
+int GuiSelectedEvent = -1;
+std::string GuiIniPath;
+std::string GuiIniName;
+std::string GuiSearch;
+std::string GuiNewEventName;
+std::string GuiStatusText;
+std::string GuiPendingDelete;
 
 static uint64_t GetEventCooldownMs(const std::string& name)
 {
@@ -191,6 +220,10 @@ static void EventCommand(PlayerClient*, const char* szLine)
 		WriteChatColor("MQ2Events::Reloading INI", USERCOLOR_TELL);
 		LoadMyEvents();
 		InitOnce = false;
+	}
+	else if (ci_equals(Arg1, "gui") || ci_equals(Arg1, "manager"))
+	{
+		OpenEventManager();
 	}
 	else if (ci_equals(Arg1, "add"))
 	{
@@ -309,12 +342,13 @@ static void EventCommand(PlayerClient*, const char* szLine)
 	}
 	else
 	{
-		WriteChatColor("MQ2Events::Usage: /event <off|on|load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|setcooldown <name> <seconds>|list>", CONCOLOR_YELLOW);
+		WriteChatColor("MQ2Events::Usage: /event <off|on|gui|load|delete <name>|enable <name>|disable <name>|settrigger <name> <trigger text>|setcommand <name> <command text>|setcooldown <name> <seconds>|list>", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Adds Variables ${EventArg1..9} that correspond with #1#..#9# in trigger text", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: event = enrage", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: triggertext = |${Target.DisplayName}| has become ENRAGED#2#", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: commandtext = /attack off", CONCOLOR_YELLOW);
 		WriteChatColor("MQ2Events::Example: cooldown = 10", CONCOLOR_YELLOW);
+		WriteChatColor("MQ2Events::Example: /event gui opens the native event manager", CONCOLOR_YELLOW);
 	}
 }
 
@@ -640,6 +674,467 @@ static void LoadMyEvents(std::string_view name)
 	}
 }
 
+static std::string TrimCopy(std::string_view text)
+{
+	size_t start = 0;
+	while (start < text.length() && std::isspace(static_cast<unsigned char>(text[start])))
+		++start;
+
+	size_t end = text.length();
+	while (end > start && std::isspace(static_cast<unsigned char>(text[end - 1])))
+		--end;
+
+	return std::string(text.substr(start, end - start));
+}
+
+static std::string SharedEventsIniPath()
+{
+	return std::string(gPathConfig) + "\\MQ2Events.ini";
+}
+
+static std::string CharacterEventsIniPath()
+{
+	if (!pLocalPC || !pLocalPC->Name[0])
+		return {};
+
+	return std::string(gPathConfig) + "\\MQ2Events_" + pLocalPC->Name + ".ini";
+}
+
+static std::string FileNameFromPath(std::string_view path)
+{
+	const size_t slash = path.find_last_of("\\/");
+	if (slash == std::string_view::npos)
+		return std::string(path);
+
+	return std::string(path.substr(slash + 1));
+}
+
+static void SetActiveEventsIni(std::string_view path)
+{
+	const std::string activePath{ path };
+	strncpy_s(INIFileName, activePath.c_str(), _TRUNCATE);
+}
+
+static bool ParseIniBool(std::string_view value, bool defaultValue)
+{
+	if (value.empty())
+		return defaultValue;
+
+	const std::string lower = LowerCopy(TrimCopy(value));
+	if (lower == "0" || lower == "false" || lower == "off" || lower == "no")
+		return false;
+	if (lower == "1" || lower == "true" || lower == "on" || lower == "yes")
+		return true;
+
+	return defaultValue;
+}
+
+static bool ValidEventName(std::string_view name)
+{
+	return !name.empty()
+		&& name.length() < MY_MAX_STRING
+		&& name.find('[') == std::string_view::npos
+		&& name.find(']') == std::string_view::npos
+		&& name.find('\r') == std::string_view::npos
+		&& name.find('\n') == std::string_view::npos;
+}
+
+static void SortGuiEvents()
+{
+	std::sort(GuiEvents.begin(), GuiEvents.end(), [](const GuiEvent& a, const GuiEvent& b)
+	{
+		return LowerCopy(a.name) < LowerCopy(b.name);
+	});
+}
+
+static int FindGuiEventIndex(std::string_view name)
+{
+	for (int i = 0; i < static_cast<int>(GuiEvents.size()); ++i)
+	{
+		if (ci_equals(GuiEvents[i].name, name))
+			return i;
+	}
+
+	return -1;
+}
+
+static GuiEvent* SelectedGuiEvent()
+{
+	if (GuiSelectedEvent < 0 || GuiSelectedEvent >= static_cast<int>(GuiEvents.size()))
+		return nullptr;
+
+	return &GuiEvents[GuiSelectedEvent];
+}
+
+static bool GuiEventMatches(const GuiEvent& event)
+{
+	if (GuiSearch.empty())
+		return true;
+
+	const std::string needle = LowerCopy(GuiSearch);
+	return LowerCopy(event.name).find(needle) != std::string::npos
+		|| LowerCopy(event.trigger).find(needle) != std::string::npos
+		|| LowerCopy(event.command).find(needle) != std::string::npos;
+}
+
+static void LoadGuiEvents(const std::string& iniPath)
+{
+	GuiEvents.clear();
+	GuiSelectedEvent = -1;
+	GuiIniPath = iniPath;
+	GuiIniName = FileNameFromPath(iniPath);
+	GuiEventsLoaded = true;
+
+	if (!_FileExists(iniPath.c_str()))
+	{
+		GuiStatusText = fmt::format("No INI found yet: {}", GuiIniName);
+		return;
+	}
+
+	for (const std::string& sectionName : GetPrivateProfileSections(iniPath))
+	{
+		if (ci_equals(sectionName, "Settings"))
+			continue;
+
+		GuiEvent event;
+		event.name = sectionName;
+		event.enabled = ParseIniBool(GetPrivateProfileString(sectionName, "enabled", "1", iniPath), true);
+		event.trigger = GetPrivateProfileString(sectionName, "trigger", "", iniPath);
+		event.command = GetPrivateProfileString(sectionName, "command", "", iniPath);
+		event.cooldown = std::max(0, GetPrivateProfileInt(sectionName, "cooldown", 0, iniPath));
+		GuiEvents.push_back(std::move(event));
+	}
+
+	SortGuiEvents();
+	if (!GuiEvents.empty())
+		GuiSelectedEvent = 0;
+
+	GuiStatusText = fmt::format("Loaded {} event(s) from {}", GuiEvents.size(), GuiIniName);
+}
+
+static bool ValidateGuiEvents()
+{
+	for (const GuiEvent& event : GuiEvents)
+	{
+		if (!ValidEventName(event.name))
+		{
+			GuiStatusText = "Event names must be 1-24 chars and cannot contain brackets or newlines.";
+			return false;
+		}
+	}
+
+	for (size_t i = 0; i < GuiEvents.size(); ++i)
+	{
+		for (size_t j = i + 1; j < GuiEvents.size(); ++j)
+		{
+			if (ci_equals(GuiEvents[i].name, GuiEvents[j].name))
+			{
+				GuiStatusText = fmt::format("Duplicate event name: {}", GuiEvents[i].name);
+				return false;
+			}
+		}
+	}
+
+	return true;
+}
+
+static bool SaveGuiEvents()
+{
+	if (GuiIniPath.empty())
+		LoadGuiEvents(SharedEventsIniPath());
+
+	if (!ValidateGuiEvents())
+		return false;
+
+	std::string selectedName;
+	if (GuiEvent* selected = SelectedGuiEvent())
+		selectedName = selected->name;
+
+	for (const std::string& sectionName : GetPrivateProfileSections(GuiIniPath))
+	{
+		if (!ci_equals(sectionName, "Settings"))
+			WritePrivateProfileString(sectionName.c_str(), nullptr, nullptr, GuiIniPath.c_str());
+	}
+
+	SortGuiEvents();
+	for (const GuiEvent& event : GuiEvents)
+	{
+		WritePrivateProfileString(event.name, "enabled", event.enabled ? "1" : "0", GuiIniPath);
+		WritePrivateProfileString(event.name, "trigger", event.trigger, GuiIniPath);
+		WritePrivateProfileString(event.name, "command", event.command, GuiIniPath);
+		WritePrivateProfileInt(event.name, "cooldown", std::max(0, event.cooldown), GuiIniPath);
+	}
+
+	if (!selectedName.empty())
+		GuiSelectedEvent = FindGuiEventIndex(selectedName);
+	if (GuiSelectedEvent < 0 && !GuiEvents.empty())
+		GuiSelectedEvent = 0;
+
+	GuiStatusText = fmt::format("Saved {}", GuiIniName);
+	return true;
+}
+
+static bool SaveAndReloadGuiEvents()
+{
+	if (!SaveGuiEvents())
+		return false;
+
+	SetActiveEventsIni(GuiIniPath);
+	LoadMyEvents();
+	InitOnce = false;
+	GuiStatusText = "Saved and reloaded MQ2Events.";
+	return true;
+}
+
+static void AddGuiEvent()
+{
+	std::string name = TrimCopy(GuiNewEventName);
+	if (!ValidEventName(name))
+	{
+		GuiStatusText = "Event names must be 1-24 chars and cannot contain brackets or newlines.";
+		return;
+	}
+
+	if (FindGuiEventIndex(name) >= 0)
+	{
+		GuiSelectedEvent = FindGuiEventIndex(name);
+		GuiStatusText = "That event already exists.";
+		return;
+	}
+
+	GuiEvents.push_back(GuiEvent{ name, true, "", "", 0 });
+	SortGuiEvents();
+	GuiSelectedEvent = FindGuiEventIndex(name);
+	GuiNewEventName.clear();
+	SaveAndReloadGuiEvents();
+}
+
+static void DeletePendingGuiEvent()
+{
+	if (GuiPendingDelete.empty())
+		return;
+
+	for (auto iter = GuiEvents.begin(); iter != GuiEvents.end(); ++iter)
+	{
+		if (ci_equals(iter->name, GuiPendingDelete))
+		{
+			GuiEvents.erase(iter);
+			break;
+		}
+	}
+
+	GuiPendingDelete.clear();
+	if (GuiSelectedEvent >= static_cast<int>(GuiEvents.size()))
+		GuiSelectedEvent = static_cast<int>(GuiEvents.size()) - 1;
+	if (GuiSelectedEvent < 0 && !GuiEvents.empty())
+		GuiSelectedEvent = 0;
+
+	SaveAndReloadGuiEvents();
+}
+
+static void OpenEventManager()
+{
+	Update_INIFileName();
+	ShowEventManager = true;
+
+	if (!GuiEventsLoaded)
+		LoadGuiEvents(INIFileName);
+}
+
+static void EventManagerCommand(PlayerClient*, const char*)
+{
+	OpenEventManager();
+}
+
+static void DrawEventManagerTopBar()
+{
+	ImGui::TextUnformatted("INI:");
+	ImGui::SameLine();
+	ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "%s", GuiIniName.c_str());
+
+	ImGui::SameLine();
+	if (ImGui::Button("Use Shared##MQ2EventsUseShared"))
+		LoadGuiEvents(SharedEventsIniPath());
+
+	ImGui::SameLine();
+	if (ImGui::Button("Use Character##MQ2EventsUseCharacter"))
+	{
+		const std::string charIni = CharacterEventsIniPath();
+		if (!charIni.empty())
+			LoadGuiEvents(charIni);
+		else
+			GuiStatusText = "No current character name available.";
+	}
+
+	ImGui::SameLine();
+	if (ImGui::Button("Refresh##MQ2EventsRefresh"))
+		LoadGuiEvents(GuiIniPath.empty() ? SharedEventsIniPath() : GuiIniPath);
+
+	ImGui::SameLine();
+	if (ImGui::Button("Save + Reload##MQ2EventsSaveReload"))
+		SaveAndReloadGuiEvents();
+
+	ImGui::SameLine();
+	if (ImGui::Button("Start Events##MQ2EventsStartEvents"))
+	{
+		SetActiveEventsIni(GuiIniPath.empty() ? SharedEventsIniPath() : GuiIniPath);
+		if (InitOnce)
+		{
+			LoadMyEvents();
+			InitOnce = false;
+		}
+		EventsActive = true;
+		GuiStatusText = "Global MQ2Events enabled. Closing this GUI will not disable events.";
+		WriteChatColor("MQ2Events::Events enabled", USERCOLOR_TELL);
+	}
+
+	ImGui::SameLine();
+	if (ImGui::Button("Stop Events##MQ2EventsStopEvents"))
+	{
+		EventsActive = false;
+		ClearCommandQueue();
+		GuiStatusText = "Global MQ2Events disabled.";
+		WriteChatColor("MQ2Events::Events disabled", USERCOLOR_TELL);
+	}
+
+	ImGui::SameLine();
+	ImGui::TextDisabled("Closing this window does not turn events off.");
+}
+
+static void DrawEventManagerList()
+{
+	ImGui::TextUnformatted("Events");
+	ImGui::InputText("Search##eventssearch", &GuiSearch);
+
+	float listHeight = ImGui::GetContentRegionAvail().y - 72.0f;
+	if (listHeight < 120.0f)
+		listHeight = 120.0f;
+
+	if (ImGui::BeginChild("##eventlist", ImVec2(260.0f, listHeight), true))
+	{
+		for (int i = 0; i < static_cast<int>(GuiEvents.size()); ++i)
+		{
+			const GuiEvent& event = GuiEvents[i];
+			if (!GuiEventMatches(event))
+				continue;
+
+			const std::string label = fmt::format("{} {}##event{}", event.enabled ? "[on]" : "[off]", event.name, i);
+			if (ImGui::Selectable(label.c_str(), GuiSelectedEvent == i))
+				GuiSelectedEvent = i;
+		}
+	}
+	ImGui::EndChild();
+
+	ImGui::InputText("New event##newname", &GuiNewEventName);
+	if (ImGui::Button("Add Event##MQ2EventsAddEvent"))
+		AddGuiEvent();
+}
+
+static void DrawEventManagerEditor()
+{
+	GuiEvent* event = SelectedGuiEvent();
+	if (!event)
+	{
+		ImGui::TextWrapped("Select an event, or create a new one.");
+		return;
+	}
+
+	ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "%s", event->name.c_str());
+	ImGui::SameLine();
+	if (ImGui::Checkbox("Enabled##selectedevent", &event->enabled))
+		SaveAndReloadGuiEvents();
+
+	ImGui::SameLine();
+	if (ImGui::Button("Delete##MQ2EventsDeleteEvent"))
+	{
+		GuiPendingDelete = event->name;
+		ImGui::OpenPopup("Delete Event?##MQ2EventsDeletePopup");
+	}
+
+	if (ImGui::BeginPopupModal("Delete Event?##MQ2EventsDeletePopup", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+	{
+		ImGui::TextWrapped("Delete event \"%s\"?", GuiPendingDelete.c_str());
+		ImGui::Separator();
+		if (ImGui::Button("Yes, delete##MQ2EventsConfirmDelete", ImVec2(120.0f, 0.0f)))
+		{
+			DeletePendingGuiEvent();
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("No##MQ2EventsCancelDelete", ImVec2(80.0f, 0.0f)))
+		{
+			GuiPendingDelete.clear();
+			ImGui::CloseCurrentPopup();
+		}
+		ImGui::EndPopup();
+	}
+
+	ImGui::Separator();
+
+	ImGui::SetNextItemWidth(120.0f);
+	if (ImGui::InputInt("Cooldown seconds##cooldown", &event->cooldown, 1, 10))
+		event->cooldown = std::max(0, event->cooldown);
+	ImGui::SameLine();
+	ImGui::TextDisabled("0 = no cooldown");
+
+	ImGui::TextWrapped("Trigger text");
+	ImGui::InputTextMultiline("##trigger", &event->trigger, ImVec2(-FLT_MIN, 92.0f));
+
+	ImGui::TextWrapped("Command to run");
+	ImGui::InputTextMultiline("##command", &event->command, ImVec2(-FLT_MIN, 92.0f));
+
+	if (ImGui::Button("Save Event + Reload##MQ2EventsSaveSelectedEvent"))
+		SaveAndReloadGuiEvents();
+
+	ImGui::SameLine();
+	if (ImGui::Button("Test Command##MQ2EventsTestCommand"))
+	{
+		if (!event->command.empty())
+			EzCommand(event->command.c_str());
+		else
+			GuiStatusText = "No command set for this event.";
+	}
+}
+
+static void DrawEventManager()
+{
+	if (!ShowEventManager)
+		return;
+
+	if (!GuiEventsLoaded)
+		OpenEventManager();
+
+	ImGui::SetNextWindowSize(ImVec2(900.0f, 560.0f), ImGuiCond_FirstUseEver);
+	if (!ImGui::Begin("MQ2Events Manager##MQ2EventsNativeManager", &ShowEventManager))
+	{
+		ImGui::End();
+		return;
+	}
+
+	DrawEventManagerTopBar();
+	ImGui::Separator();
+
+	if (!GuiStatusText.empty())
+	{
+		ImGui::TextWrapped("%s", GuiStatusText.c_str());
+		ImGui::Separator();
+	}
+
+	if (ImGui::BeginTable("##layout", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV))
+	{
+		ImGui::TableSetupColumn("List", ImGuiTableColumnFlags_WidthFixed, 285.0f);
+		ImGui::TableSetupColumn("Editor");
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		DrawEventManagerList();
+		ImGui::TableNextColumn();
+		DrawEventManagerEditor();
+		ImGui::EndTable();
+	}
+
+	ImGui::End();
+}
+
 static void FeedEventLine(const char* line, const char* source)
 {
 	if (ShuttingDown || !EventsActive || !pEventsEvent || !line || !line[0] || gGameState != GAMESTATE_INGAME)
@@ -752,6 +1247,7 @@ PLUGIN_API void InitializePlugin()
 
 	AddCommand("/event", EventCommand);
 	AddCommand("/eventdebug", EventsDebug);
+	AddCommand("/mq2events", EventManagerCommand);
 	AddMQ2Data("EventArg1", dataTriggerVar1);
 	AddMQ2Data("EventArg2", dataTriggerVar2);
 	AddMQ2Data("EventArg3", dataTriggerVar3);
@@ -783,6 +1279,7 @@ PLUGIN_API void ShutdownPlugin()
 
 	RemoveCommand("/event");
 	RemoveCommand("/eventdebug");
+	RemoveCommand("/mq2events");
 	RemoveMQ2Data("EventArg1");
 	RemoveMQ2Data("EventArg2");
 	RemoveMQ2Data("EventArg3");
@@ -811,6 +1308,11 @@ PLUGIN_API void OnPulse()
 		EventCommandReady = false;
 		EventCommandBuffer.clear();
 	}
+}
+
+PLUGIN_API void OnUpdateImGui()
+{
+	DrawEventManager();
 }
 
 PLUGIN_API void SetGameState(DWORD GameState)
